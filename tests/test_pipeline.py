@@ -1,0 +1,318 @@
+"""Comprehensive Phase 0 & Phase 1 pytest suite for LivGuard XAI."""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+import pytest
+
+from app.benchmark import run_benchmark, run_twist_suite
+from app.config import POLICY, load_settings, parse_bool_env
+from app.data_loader import DataStore
+from app.tools import (
+    analyze_entity_cluster,
+    apply_twist_and_diff,
+    check_receipt_collisions,
+    get_claim_dossier,
+    investigate_claim_deterministic,
+    verify_bogo_offer_terms,
+)
+
+
+# ---------------------------------------------------------------------------
+# Config & Compliance Tests
+# ---------------------------------------------------------------------------
+class TestConfigCompliance:
+    def test_enterprise_flag_parses_1_and_true_case_insensitive(self) -> None:
+        assert parse_bool_env("1") is True
+        assert parse_bool_env("true") is True
+        assert parse_bool_env("TRUE") is True
+        assert parse_bool_env(" True ") is True
+        assert parse_bool_env("0") is False
+        assert parse_bool_env("false") is False
+        assert parse_bool_env("") is False
+        assert parse_bool_env(None) is False
+
+    def test_vertex_mode_requires_flag_and_project_ignores_api_keys(self) -> None:
+        s_local = load_settings({"GEMINI_API_KEY": "should-be-ignored", "GOOGLE_API_KEY": "also-ignored"})
+        assert s_local.runtime_mode == "local_mock"
+        assert s_local.use_enterprise_vertex_ai is False
+        assert s_local.google_cloud_location == "global"
+        assert s_local.port == 8080
+
+        s_vertex_1 = load_settings(
+            {
+                "GOOGLE_GENAI_USE_ENTERPRISE": "1",
+                "GOOGLE_CLOUD_PROJECT": "livguard-demo-proj",
+                "GOOGLE_CLOUD_LOCATION": "global",
+                "PORT": "9090",
+            }
+        )
+        assert s_vertex_1.runtime_mode == "vertex_ai"
+        assert s_vertex_1.port == 9090
+
+        s_vertex_true = load_settings(
+            {
+                "GOOGLE_GENAI_USE_ENTERPRISE": "TrUe",
+                "GOOGLE_CLOUD_PROJECT": "livguard-demo-proj",
+            }
+        )
+        assert s_vertex_true.runtime_mode == "vertex_ai"
+
+        # Flag without project stays safely in local_mock
+        s_missing_proj = load_settings({"GOOGLE_GENAI_USE_ENTERPRISE": "1"})
+        assert s_missing_proj.runtime_mode == "local_mock"
+
+
+# ---------------------------------------------------------------------------
+# Dataset Integrity Tests
+# ---------------------------------------------------------------------------
+class TestDatasetIntegrity:
+    def test_counts_and_cohorts(self) -> None:
+        ds = DataStore()
+        claims = ds.get_all_claims()
+        assert len(claims) == 30
+        assert len(ds.get_all_offers()) == 6
+        assert len(ds.get_all_accounts()) == 26
+        assert len(ds.list_twists()) == 2
+
+        by_cohort: dict[str, int] = {}
+        for c in claims:
+            by_cohort[c.cohort] = by_cohort.get(c.cohort, 0) + 1
+        assert by_cohort == {
+            "fraud_ring": 6,
+            "honest_family": 5,
+            "conflict": 4,
+            "clean_baseline": 15,
+        }
+
+    def test_referential_integrity_and_fraud_ring_pos_present(self) -> None:
+        ds = DataStore()
+        for c in ds.get_all_claims():
+            # Every account and offer referenced by a claim must exist
+            acct = ds.get_account(c.account_id)
+            offer = ds.get_offer(c.offer_id)
+            assert c.merchant_id == offer.merchant_id
+            assert acct.account_id == c.account_id
+            # Parseable ISO timestamp
+            datetime.fromisoformat(c.claim_timestamp)
+
+        # Fraud ring claims MUST have POS logs present (amount mismatch, not missing)
+        for i in range(1, 7):
+            cid = f"CLM-{i:03d}"
+            pos = ds.get_pos_log_for_claim(cid)
+            assert pos is not None, f"{cid} must have POS log present"
+            assert pos.settlement_status == "settled"
+
+        # CLM-011 and CLM-013 intentionally start without POS logs
+        assert ds.get_pos_log_for_claim("CLM-011") is None
+        assert ds.get_pos_log_for_claim("CLM-013") is None
+
+    def test_fraud_ring_spans_4_accounts_2_hashes_3_merchants_within_38_min(self) -> None:
+        ds = DataStore()
+        ring = [ds.get_claim(f"CLM-{i:03d}") for i in range(1, 7)]
+        assert len({c.account_id for c in ring}) == 4
+        assert len({c.receipt_hash for c in ring}) == 2
+        assert len({c.merchant_id for c in ring}) == 3
+        dts = sorted(datetime.fromisoformat(c.claim_timestamp) for c in ring)
+        span_min = (dts[-1] - dts[0]).total_seconds() / 60.0
+        assert span_min == pytest.approx(38.0)
+
+
+# ---------------------------------------------------------------------------
+# Individual Deterministic Tool Tests (5 Tools + Citations)
+# ---------------------------------------------------------------------------
+class TestDeterministicTools:
+    def test_tool1_get_claim_dossier_and_blurry_ocr(self) -> None:
+        ds = DataStore()
+        d12 = get_claim_dossier("CLM-012", store=ds)
+        assert d12["ocr_flagged"] is True
+        assert d12["conflicts_detected"]
+        assert any(c["record_id"] == "CLM-012" for c in d12["citations"])
+        assert any(c["record_id"] == "ACC-301" for c in d12["citations"])
+
+    def test_tool2_verify_bogo_offer_terms_expired_and_clean(self) -> None:
+        ds = DataStore()
+        expired = verify_bogo_offer_terms(
+            offer_id="OFF-QKG-EXP",
+            claim_timestamp="2026-12-18T19:38:00+05:00",
+            bill_amount=3200,
+            items=["BBQ Platter Small"],
+            claim_id="CLM-006",
+            store=ds,
+        )
+        assert expired["passed"] is False
+        assert any(v["code"] == "offer_expired" for v in expired["violations"])
+        assert any(c["source_type"] == "offer_term" and c["record_id"] == "OFF-QKG-EXP" for c in expired["citations"])
+
+        clean = verify_bogo_offer_terms(
+            offer_id="OFF-RRT-01",
+            claim_timestamp="2026-12-19T20:15:00+05:00",  # Saturday
+            bill_amount=4200,
+            items=["Tikka Karahi", "Seekh Kebab", "Naan Basket"],
+            claim_id="CLM-019",
+            store=ds,
+        )
+        assert clean["passed"] is True
+        assert clean["violation_count"] == 0
+
+    def test_tool3_check_receipt_collisions_ring_vs_family(self) -> None:
+        ds = DataStore()
+        ring = check_receipt_collisions("RCPT-HASH-RING-A1", "MER-KBC", "CLM-001", store=ds)
+        assert ring["duplicate_hash_cross_account"] is True
+        assert ring["amount_mismatch"] is True
+        assert ring["pos_missing"] is False
+        assert ring["exact_pos_match"] is False
+        assert len(ring["distinct_accounts_for_hash"]) == 3
+
+        fam = check_receipt_collisions("RCPT-HASH-FAM-007", "MER-KBC", "CLM-007", store=ds)
+        assert fam["duplicate_hash_cross_account"] is False
+        assert fam["exact_pos_match"] is True
+        assert fam["amount_variance_pct"] == 0.0
+
+    def test_tool4_analyze_entity_cluster_graph_separates_ring_and_family(self) -> None:
+        ds = DataStore()
+        ring_c = analyze_entity_cluster("ACC-101", store=ds)
+        assert ring_c["cluster_classification"] == "collusion_ring"
+        assert sorted(ring_c["cluster_account_ids"]) == ["ACC-101", "ACC-102", "ACC-103", "ACC-104"]
+        assert ring_c["rapid_velocity_triggered"] is True
+        assert ring_c["claims_in_window_60m"] == 6
+        assert any(e["edge_type"] == "receipt_collision" for e in ring_c["graph"]["edges"])
+
+        fam_c = analyze_entity_cluster("ACC-201", store=ds)
+        assert fam_c["cluster_classification"] == "verified_household"
+        assert sorted(fam_c["cluster_account_ids"]) == ["ACC-201", "ACC-202", "ACC-203"]
+        assert fam_c["has_cross_account_receipt_collision"] is False
+        assert fam_c["rapid_velocity_triggered"] is False
+        assert fam_c["unique_payment_last4_count"] == 3
+        assert any(e["edge_type"] == "household_link" for e in fam_c["graph"]["edges"])
+
+    def test_every_claim_produces_citations_and_valid_ranges(self) -> None:
+        ds = DataStore()
+        for claim in ds.get_all_claims():
+            inv = investigate_claim_deterministic(claim.claim_id, store=ds)
+            assert len(inv.tool_traces) == 5
+            assert [t.step_index for t in inv.tool_traces] == [1, 2, 3, 4, 5]
+            assert 0.0 <= inv.attribution.risk_score <= 1.0
+            assert 0.0 <= inv.attribution.confidence_score <= 1.0
+            assert len(inv.attribution.citations) >= 3
+            for trace in inv.tool_traces:
+                assert len(trace.citations) >= 1, f"{claim.claim_id} tool {trace.tool_name} missing citations"
+
+
+# ---------------------------------------------------------------------------
+# Exact Math Checks for Conflict Cases & High-Value Flag
+# ---------------------------------------------------------------------------
+class TestApprovedMathFixesAndFlags:
+    def test_clm_012_blurry_ocr_escalates_at_060(self) -> None:
+        inv = investigate_claim_deterministic("CLM-012", store=DataStore())
+        assert inv.attribution.confidence_score == pytest.approx(0.60)
+        assert inv.attribution.verdict_category == "ESCALATE"
+
+    def test_clm_013_missing_pos_escalates_at_060(self) -> None:
+        inv = investigate_claim_deterministic("CLM-013", store=DataStore())
+        assert inv.attribution.confidence_score == pytest.approx(0.60)
+        assert inv.attribution.verdict_category == "ESCALATE"
+
+    def test_clm_014_unreconciled_timestamp_conflict_escalates_at_055(self) -> None:
+        inv = investigate_claim_deterministic("CLM-014", store=DataStore())
+        assert inv.attribution.confidence_score == pytest.approx(0.55)
+        assert inv.attribution.verdict_category == "ESCALATE"
+
+    def test_clm_015_rs450_gap_manual_override_escalates_at_060(self) -> None:
+        inv = investigate_claim_deterministic("CLM-015", store=DataStore())
+        assert inv.attribution.risk_score == pytest.approx(0.30)
+        assert inv.attribution.confidence_score == pytest.approx(0.60)
+        assert inv.attribution.verdict_category == "ESCALATE"
+
+    def test_clm_011_pre_twist_escalates_at_060(self) -> None:
+        inv = investigate_claim_deterministic("CLM-011", store=DataStore())
+        assert inv.attribution.confidence_score == pytest.approx(0.60)
+        assert inv.attribution.verdict_category == "ESCALATE"
+        assert inv.graph.cluster_classification == "pending_household"
+
+    def test_high_value_legitimate_dinners_approve_with_flag(self) -> None:
+        ds = DataStore()
+        for cid in ("CLM-022", "CLM-028"):
+            inv = investigate_claim_deterministic(cid, store=ds)
+            assert inv.bill_amount_pkr >= POLICY.high_value_threshold_pkr
+            assert inv.attribution.verdict_category == "APPROVE"
+            assert inv.attribution.high_value_review is True
+            assert inv.attribution.high_value_reason is not None
+            assert "HIGH-VALUE REVIEW" in inv.attribution.recommended_action
+
+
+# ---------------------------------------------------------------------------
+# 30-Claim Benchmark & Twist A / Twist B Verification
+# ---------------------------------------------------------------------------
+class TestBenchmarkAndTwists:
+    def test_30_claim_benchmark_invariants(self) -> None:
+        summary = run_benchmark()
+        assert summary.total_claims == 30
+        assert summary.passed_claims == 30
+        assert summary.overall_accuracy_pct == 100.0
+        assert summary.fraud_ring_total == 6
+        assert summary.fraud_ring_rejected == 6
+        assert summary.fraud_ring_recall_pct == 100.0
+        assert summary.honest_family_total == 5
+        assert summary.honest_family_approved == 4
+        assert summary.honest_family_escalated == 1
+        assert summary.honest_family_false_positives == 0
+        assert summary.honest_family_fpr_pct == 0.0
+        assert summary.conflict_total == 4
+        assert summary.conflict_escalated == 4
+        assert summary.escalation_accuracy_pct == 100.0
+        assert summary.clean_baseline_total == 15
+        assert summary.clean_baseline_approved == 15
+        assert "CLM-022" in summary.high_value_flagged_claim_ids
+        assert "CLM-028" in summary.high_value_flagged_claim_ids
+
+    def test_twist_a_flips_clm_019_approve_to_reject_at_066_risk(self) -> None:
+        ds = DataStore()
+        diff = apply_twist_and_diff("twist_a_invalidation", store=ds)
+        assert diff.claim_id == "CLM-019"
+        assert diff.verdict_changed is True
+        assert diff.before.verdict == "APPROVE_PAYOUT"
+        assert diff.before.risk_score == pytest.approx(0.01)
+        assert diff.before.confidence_score == pytest.approx(0.95)
+        assert diff.after.verdict_category == "REJECT"
+        assert diff.after.verdict == "REJECT_POLICY_VIOLATION"
+        assert diff.after.account_freeze_recommended is False
+        assert diff.after.risk_score == pytest.approx(0.66)
+        assert diff.after.confidence_score == pytest.approx(0.75)
+        assert "Family Platter" in diff.customer_explanation
+        assert "OFF-RRT-01" in diff.merchant_explanation
+        assert "POS-019" in diff.merchant_explanation
+
+    def test_twist_b_flips_clm_011_escalate_to_approve_at_095_conf(self) -> None:
+        ds = DataStore()
+        diff = apply_twist_and_diff("twist_b_exoneration", store=ds)
+        assert diff.claim_id == "CLM-011"
+        assert diff.verdict_changed is True
+        assert diff.before.verdict == "ESCALATE_MERCHANT_AUDIT"
+        assert diff.before.confidence_score == pytest.approx(0.60)
+        assert diff.after.verdict == "APPROVE_PAYOUT"
+        assert diff.after.confidence_score == pytest.approx(0.95)
+        assert diff.after.risk_score == pytest.approx(0.00)
+        assert any(f.key == "verified_household" and f.delta == -0.28 for f in diff.after.factors)
+        assert "POS-011" in diff.customer_explanation
+        assert "POS-011" in diff.merchant_explanation
+
+    def test_reset_restores_clean_state_and_audit_log(self) -> None:
+        ds = DataStore()
+        entry = ds.record_audit_entry("CLM-001", "REJECT_FREEZE", "Confirmed duplicate hash ring.")
+        assert entry.entry_id == "AUD-0001"
+        ds.apply_twist("twist_a_invalidation")
+        assert ds.active_twists() == ["twist_a_invalidation"]
+        assert len(ds.get_audit_log()) == 1
+
+        ds.reset()
+        assert ds.active_twists() == []
+        assert ds.get_audit_log() == []
+        inv_after_reset = investigate_claim_deterministic("CLM-019", store=ds)
+        assert inv_after_reset.attribution.verdict == "APPROVE_PAYOUT"
+
+    def test_run_twist_suite_helper(self) -> None:
+        suite = run_twist_suite()
+        assert suite["twist_a_invalidation"].verdict_changed is True
+        assert suite["twist_b_exoneration"].verdict_changed is True
