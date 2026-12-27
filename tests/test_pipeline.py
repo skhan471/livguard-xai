@@ -477,3 +477,74 @@ class TestAgentAndFastAPI:
             assert inv_restored["verdict"] == "APPROVE_PAYOUT"
         finally:
             client.post("/api/reset")
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: Production Hardening, Fallback Transparency & Smoke Preflight Tests
+# ---------------------------------------------------------------------------
+class TestPhase3Hardening:
+    def test_health_and_response_expose_model_name_and_fallback_reason(self) -> None:
+        client = TestClient(app)
+        health = client.get("/health").json()
+        assert "model_name" in health
+        assert health["model_name"] is None
+
+        inv = client.post("/api/investigate/CLM-001").json()
+        assert inv["model_name"] is None
+        assert inv["fallback_reason"] is None
+
+    def test_vertex_config_safety_caps_and_strict_default(self) -> None:
+        s = load_settings(
+            {
+                "GOOGLE_GENAI_USE_ENTERPRISE": "1",
+                "GOOGLE_CLOUD_PROJECT": "proj-123",
+                "VERTEX_MAX_TURNS": "99",  # clamped to <= 12
+                "VERTEX_TIMEOUT_SECONDS": "30",
+            }
+        )
+        assert s.vertex_max_turns == 12
+        assert s.vertex_timeout_seconds == 30.0
+        assert s.vertex_allow_fallback is False
+
+    def test_vertex_failure_never_silently_fakes_vertex_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import app.agent as agent_mod
+
+        def _boom(*args, **kwargs):
+            raise ConnectionError("Simulated ADC failure")
+
+        monkeypatch.setattr(agent_mod, "_investigate_vertex_ai", _boom)
+        vertex_cfg = load_settings(
+            {
+                "GOOGLE_GENAI_USE_ENTERPRISE": "1",
+                "GOOGLE_CLOUD_PROJECT": "fake-proj",
+                "GOOGLE_CLOUD_LOCATION": "global",
+            }
+        )
+
+        # Strict mode (default) surfaces error
+        with pytest.raises(RuntimeError, match="Simulated ADC failure"):
+            investigate_claim("CLM-001", store=DataStore(), active_settings=vertex_cfg, allow_fallback=False)
+
+        # Explicit fallback reports local_deterministic + fallback_reason transparently
+        res = investigate_claim("CLM-001", store=DataStore(), active_settings=vertex_cfg, allow_fallback=True)
+        assert res.mode == "local_deterministic"
+        assert res.model_name is None
+        assert res.fallback_reason is not None
+        assert "Simulated ADC failure" in res.fallback_reason
+        assert "Fallback to local_deterministic" in res.executive_summary
+
+    def test_smoke_vertex_rejects_api_keys_and_missing_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from scripts.smoke_vertex import run_smoke_check
+
+        monkeypatch.setenv("GEMINI_API_KEY", "forbidden-test-key")
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+        assert run_smoke_check() == 1
+
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.setenv("GOOGLE_API_KEY", "forbidden-test-key-2")
+        assert run_smoke_check() == 1
+
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+        monkeypatch.delenv("GOOGLE_GENAI_USE_ENTERPRISE", raising=False)
+        monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+        assert run_smoke_check() == 1

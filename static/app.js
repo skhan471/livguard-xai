@@ -490,7 +490,9 @@
     document.getElementById('merchant-outcome').textContent = inv.merchant_outcome;
 
     // Right column: summary, conflicts, trace, HITL
-    document.getElementById('trace-mode-tag').textContent = inv.mode;
+    const modelLabel = inv.model_name ? ` (${inv.model_name})` : '';
+    const fbLabel = inv.fallback_reason ? ' • FALLBACK' : '';
+    document.getElementById('trace-mode-tag').textContent = `${inv.mode}${modelLabel}${fbLabel}`;
     document.getElementById('executive-summary').textContent = inv.executive_summary;
 
     const cBox = document.getElementById('conflicts-box');

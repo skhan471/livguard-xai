@@ -1,7 +1,7 @@
-# LivGuard XAI — Core Python dependencies (Phase 0–1 local & Phase 2–3 Cloud Run ready)
-# Note: google-genai will be used in Phase 3 via Vertex AI ADC (zero API keys)
-fastapi>=0.115.0,<1.0.0
-uvicorn[standard]>=0.32.0,<1.0.0
-pydantic>=2.9.0,<3.0.0
-google-genai>=1.0.0
-pytest>=8.3.0,<10.0.0
+# LivGuard XAI — Pinned Python Dependencies (Verified on Python 3.14 & >=3.11 for python:3.11-slim)
+# Vertex AI / Agent Platform calls use google-genai via Application Default Credentials (zero API keys).
+fastapi==0.168.5
+uvicorn[standard]==0.58.0
+pydantic==2.14.4
+google-genai==3.12.0
+pytest==9.2.0

@@ -227,7 +227,9 @@ class AgentInvestigationResponse(BaseModel):
     merchant_name: str
     bill_amount_pkr: float
     mode: Literal["local_deterministic", "vertex_ai"]
+    model_name: str | None = None
     gemini_model: str | None = None
+    fallback_reason: str | None = None
     active_twists: list[str] = Field(default_factory=list)
     verdict: VerdictCode
     verdict_category: VerdictCategory

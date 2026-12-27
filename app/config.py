@@ -68,6 +68,9 @@ class Settings:
     google_cloud_project: str | None
     google_cloud_location: str
     gemini_model: str
+    vertex_max_turns: int
+    vertex_timeout_seconds: float
+    vertex_allow_fallback: bool
     policy: PolicyWeights
 
     @property
@@ -104,6 +107,20 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
     except ValueError:
         port = 8080
 
+    max_turns_raw = source.get("VERTEX_MAX_TURNS", "8")
+    try:
+        vertex_max_turns = max(1, min(12, int(max_turns_raw)))
+    except ValueError:
+        vertex_max_turns = 8
+
+    timeout_raw = source.get("VERTEX_TIMEOUT_SECONDS", "45")
+    try:
+        vertex_timeout_seconds = max(5.0, min(120.0, float(timeout_raw)))
+    except ValueError:
+        vertex_timeout_seconds = 45.0
+
+    vertex_allow_fallback = parse_bool_env(source.get("VERTEX_ALLOW_FALLBACK"), default=False)
+
     return Settings(
         data_dir=DATA_DIR,
         port=port,
@@ -111,6 +128,9 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         google_cloud_project=project,
         google_cloud_location=location,
         gemini_model=model,
+        vertex_max_turns=vertex_max_turns,
+        vertex_timeout_seconds=vertex_timeout_seconds,
+        vertex_allow_fallback=vertex_allow_fallback,
         policy=PolicyWeights(),
     )
 

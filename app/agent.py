@@ -166,7 +166,8 @@ def _assemble_response(
     merchant_name: str,
     bill_amount_pkr: float,
     mode: str,
-    gemini_model: str | None,
+    model_name: str | None,
+    fallback_reason: str | None,
     active_twists: list[str],
     attribution: AttributionResult,
     traces: list[ToolTrace],
@@ -185,7 +186,9 @@ def _assemble_response(
         merchant_name=merchant_name,
         bill_amount_pkr=bill_amount_pkr,
         mode=mode,  # type: ignore[arg-type]
-        gemini_model=gemini_model,
+        model_name=model_name,
+        gemini_model=model_name,
+        fallback_reason=fallback_reason,
         active_twists=active_twists,
         verdict=attribution.verdict,
         verdict_category=attribution.verdict_category,
@@ -213,6 +216,7 @@ def _assemble_response(
 def _investigate_local_deterministic(
     claim_id: str,
     store: DataStore,
+    fallback_reason: str | None = None,
 ) -> AgentInvestigationResponse:
     inv = investigate_claim_deterministic(claim_id, store=store)
     summary = _build_local_executive_summary(
@@ -222,6 +226,8 @@ def _investigate_local_deterministic(
         attribution=inv.attribution,
         graph=inv.graph,
     )
+    if fallback_reason:
+        summary = f"[Fallback to local_deterministic — {fallback_reason}] {summary}"
     return _assemble_response(
         claim_id=inv.claim_id,
         cohort=inv.cohort,
@@ -229,7 +235,8 @@ def _investigate_local_deterministic(
         merchant_name=inv.merchant_name,
         bill_amount_pkr=inv.bill_amount_pkr,
         mode="local_deterministic",
-        gemini_model=None,
+        model_name=None,
+        fallback_reason=fallback_reason,
         active_twists=inv.active_twists,
         attribution=inv.attribution,
         traces=inv.tool_traces,
@@ -317,10 +324,12 @@ def _investigate_vertex_ai(
             "Vertex AI mode requires GOOGLE_GENAI_USE_ENTERPRISE=1 and GOOGLE_CLOUD_PROJECT set (ADC only)."
         )
 
+    per_call_timeout_ms = int(min(cfg.vertex_timeout_seconds, 30.0) * 1000)
     client = genai.Client(
         enterprise=True,
         project=cfg.google_cloud_project,
         location=cfg.google_cloud_location,
+        http_options=types.HttpOptions(timeout=per_call_timeout_ms),
     )
     tools = _build_vertex_tool_declarations()
     gen_config = types.GenerateContentConfig(
@@ -453,8 +462,16 @@ def _investigate_vertex_ai(
         )
     ]
 
+    max_turns = min(cfg.vertex_max_turns, MAX_VERTEX_AGENT_TURNS)
+    deadline = time.monotonic() + cfg.vertex_timeout_seconds
     final_text: str | None = None
-    for _turn in range(MAX_VERTEX_AGENT_TURNS):
+    for turn_idx in range(max_turns):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"Vertex AI investigation for {claim_id} exceeded {cfg.vertex_timeout_seconds:.1f}s timeout budget "
+                f"after {turn_idx} turn(s)."
+            )
         response = client.models.generate_content(
             model=cfg.gemini_model,
             contents=contents,
@@ -485,6 +502,12 @@ def _investigate_vertex_ai(
                 )
             )
         contents.append(types.Content(role="user", parts=fn_response_parts))
+    else:
+        logger.warning(
+            "Vertex AI hit max_turns=%d cap for %s; proceeding with deterministic completeness guard.",
+            max_turns,
+            claim_id,
+        )
 
     # Deterministic completeness guardrail: never skip scoring or routing
     for req_tool, req_args in (
@@ -522,7 +545,8 @@ def _investigate_vertex_ai(
         merchant_name=offer_obj.merchant_name,
         bill_amount_pkr=claim_obj.bill_amount_pkr,
         mode="vertex_ai",
-        gemini_model=cfg.gemini_model,
+        model_name=cfg.gemini_model,
+        fallback_reason=None,
         active_twists=store.active_twists(),
         attribution=attribution,
         traces=traces,
@@ -536,12 +560,28 @@ def investigate_claim(
     claim_id: str,
     store: DataStore | None = None,
     active_settings: Settings | None = None,
+    allow_fallback: bool | None = None,
 ) -> AgentInvestigationResponse:
-    """Investigate a single claim in the active agent mode (local_deterministic or vertex_ai)."""
+    """Investigate a single claim in the active agent mode (local_deterministic or vertex_ai).
+
+    Never silently fakes vertex_ai mode on failure: when allow_fallback is False
+    (default), Vertex AI errors are logged and re-raised. When allow_fallback is
+    True, mode explicitly switches to 'local_deterministic' with fallback_reason set.
+    """
     ds = store or get_store()
     cfg = active_settings or default_settings
+    should_fallback = cfg.vertex_allow_fallback if allow_fallback is None else allow_fallback
+
     if cfg.agent_mode == "vertex_ai":
-        return _investigate_vertex_ai(claim_id, store=ds, cfg=cfg)
+        try:
+            return _investigate_vertex_ai(claim_id, store=ds, cfg=cfg)
+        except Exception as exc:
+            reason = f"vertex_ai_error: {type(exc).__name__}: {exc}"
+            logger.exception("Vertex AI investigation failed for %s (%s)", claim_id, reason)
+            if should_fallback:
+                return _investigate_local_deterministic(claim_id, store=ds, fallback_reason=reason)
+            raise RuntimeError(reason) from exc
+
     return _investigate_local_deterministic(claim_id, store=ds)
 
 
@@ -549,11 +589,17 @@ def execute_twist(
     twist_id: str,
     store: DataStore | None = None,
     active_settings: Settings | None = None,
+    allow_fallback: bool | None = None,
 ) -> TwistResponse:
     """Inject a twist, compute deterministic Before vs. After DecisionDiff, and run agent on target."""
     ds = store or get_store()
     diff = apply_twist_and_diff(twist_id, store=ds)
-    investigation = investigate_claim(diff.claim_id, store=ds, active_settings=active_settings)
+    investigation = investigate_claim(
+        diff.claim_id,
+        store=ds,
+        active_settings=active_settings,
+        allow_fallback=allow_fallback,
+    )
     return TwistResponse(
         diff=diff,
         investigation=investigation,

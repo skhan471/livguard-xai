@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from app.models import (
 )
 from app.tools import investigate_claim_deterministic
 
+logger = logging.getLogger(__name__)
 STATIC_DIR: Path = BASE_DIR / "static"
 
 app = FastAPI(
@@ -55,12 +57,14 @@ def serve_index() -> FileResponse:
 def health_check() -> dict[str, Any]:
     """Cloud Run liveness probe reporting active mode and loaded claim count."""
     store = get_store()
+    active_model = settings.gemini_model if settings.agent_mode == "vertex_ai" else None
     return {
         "status": "ok",
         "service": "livguard-xai",
         "mode": settings.runtime_mode,
         "agent_mode": settings.agent_mode,
-        "gemini_model": settings.gemini_model if settings.agent_mode == "vertex_ai" else None,
+        "model_name": active_model,
+        "gemini_model": active_model,
         "claim_count": len(store.get_all_claims()),
         "active_twists": store.active_twists(),
     }
@@ -133,7 +137,11 @@ def investigate_endpoint(claim_id: str) -> AgentInvestigationResponse:
         store.get_claim(claim_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"Claim not found: {claim_id}") from exc
-    return investigate_claim(claim_id, store=store)
+    try:
+        return investigate_claim(claim_id, store=store)
+    except (RuntimeError, TimeoutError) as exc:
+        logger.error("Agent execution failed for %s: %s", claim_id, exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.post("/api/twist/{twist_id}", response_model=TwistResponse)
@@ -144,7 +152,11 @@ def apply_twist_endpoint(twist_id: str) -> TwistResponse:
         store.get_twist(twist_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"Unknown twist_id: {twist_id}") from exc
-    return execute_twist(twist_id, store=store)
+    try:
+        return execute_twist(twist_id, store=store)
+    except (RuntimeError, TimeoutError) as exc:
+        logger.error("Twist execution failed for %s: %s", twist_id, exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.post("/api/decision/{claim_id}", response_model=AuditEntry)
