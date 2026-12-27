@@ -6,9 +6,13 @@ from datetime import datetime
 
 import pytest
 
+from fastapi.testclient import TestClient
+
+from app.agent import investigate_claim
 from app.benchmark import run_benchmark, run_twist_suite
 from app.config import POLICY, load_settings, parse_bool_env
 from app.data_loader import DataStore
+from app.main import app
 from app.tools import (
     analyze_entity_cluster,
     apply_twist_and_diff,
@@ -316,3 +320,160 @@ class TestBenchmarkAndTwists:
         suite = run_twist_suite()
         assert suite["twist_a_invalidation"].verdict_changed is True
         assert suite["twist_b_exoneration"].verdict_changed is True
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Dual-Mode Agent & FastAPI Integration Tests (All 7 Endpoints + UI)
+# ---------------------------------------------------------------------------
+class TestAgentAndFastAPI:
+    def test_agent_local_deterministic_response_schema_and_merchant_nodes(self) -> None:
+        res = investigate_claim("CLM-001", store=DataStore())
+        assert res.claim_id == "CLM-001"
+        assert res.mode == "local_deterministic"
+        assert res.gemini_model is None
+        assert res.verdict == "REJECT_FREEZE_RING"
+        assert res.risk_score == pytest.approx(0.97)
+        assert res.confidence_score == pytest.approx(0.95)
+        assert res.account_freeze_recommended is True
+        assert len(res.trace) == 5
+        assert len(res.attributions) >= 3
+        assert res.confidence_deductions == []
+        assert len(res.citations) >= 3
+        assert res.executive_summary
+        assert res.customer_outcome
+        assert res.merchant_outcome
+        # Graph includes merchant nodes for visualization without breaking 4-account ring BFS
+        node_types = {n.node_type for n in res.graph.nodes}
+        assert {"account", "phone", "device", "address", "card", "receipt", "merchant"}.issubset(node_types)
+        assert sorted(res.graph.cluster_account_ids) == ["ACC-101", "ACC-102", "ACC-103", "ACC-104"]
+
+    def test_vertex_mode_config_reports_vertex_ai_agent_mode(self) -> None:
+        s = load_settings(
+            {
+                "GOOGLE_GENAI_USE_ENTERPRISE": "1",
+                "GOOGLE_CLOUD_PROJECT": "test-project-id",
+                "GOOGLE_CLOUD_LOCATION": "global",
+                "GEMINI_MODEL": "gemini-2.5-flash",
+            }
+        )
+        assert s.agent_mode == "vertex_ai"
+        assert s.gemini_model == "gemini-2.5-flash"
+
+    def test_fastapi_root_and_all_7_endpoints(self) -> None:
+        client = TestClient(app)
+
+        # Ensure clean baseline before and after test
+        reset_init = client.post("/api/reset")
+        assert reset_init.status_code == 200
+        assert reset_init.json()["status"] == "reset"
+
+        try:
+            # 1. Root HTML serves workbench
+            root = client.get("/")
+            assert root.status_code == 200
+            assert "LivGuard XAI" in root.text
+            assert "/static/app.js" in root.text
+            assert "/static/graph.js" in root.text
+
+            # 2. Static assets served
+            assert client.get("/static/app.js").status_code == 200
+            assert client.get("/static/graph.js").status_code == 200
+
+            # 3. GET /health
+            health = client.get("/health")
+            assert health.status_code == 200
+            hdata = health.json()
+            assert hdata["status"] == "ok"
+            assert hdata["mode"] == "local_mock"
+            assert hdata["agent_mode"] == "local_deterministic"
+            assert hdata["claim_count"] == 30
+
+            # 4. GET /api/claims
+            claims_resp = client.get("/api/claims")
+            assert claims_resp.status_code == 200
+            cdata = claims_resp.json()
+            assert len(cdata["claims"]) == 30
+            assert cdata["active_twists"] == []
+
+            # 5. POST /api/investigate/{claim_id}
+            inv_ring = client.post("/api/investigate/CLM-001")
+            assert inv_ring.status_code == 200
+            assert inv_ring.json()["verdict"] == "REJECT_FREEZE_RING"
+            assert inv_ring.json()["account_freeze_recommended"] is True
+
+            inv_fam = client.post("/api/investigate/CLM-007")
+            assert inv_fam.status_code == 200
+            assert inv_fam.json()["verdict"] == "APPROVE_PAYOUT"
+            assert inv_fam.json()["risk_score"] == pytest.approx(0.0)
+            assert inv_fam.json()["graph"]["cluster_classification"] == "verified_household"
+
+            inv_gap = client.post("/api/investigate/CLM-013")
+            assert inv_gap.status_code == 200
+            assert inv_gap.json()["verdict"] == "ESCALATE_MERCHANT_AUDIT"
+            assert inv_gap.json()["confidence_score"] == pytest.approx(0.60)
+            assert len(inv_gap.json()["confidence_deductions"]) == 1
+
+            # 404 check on missing claim
+            assert client.post("/api/investigate/CLM-999").status_code == 404
+
+            # 6. POST /api/twist/twist_a_invalidation & twist_b_exoneration
+            ta = client.post("/api/twist/twist_a_invalidation")
+            assert ta.status_code == 200
+            ta_data = ta.json()
+            assert ta_data["diff"]["verdict_changed"] is True
+            assert ta_data["diff"]["before"]["verdict"] == "APPROVE_PAYOUT"
+            assert ta_data["diff"]["after"]["verdict"] == "REJECT_POLICY_VIOLATION"
+            assert ta_data["investigation"]["risk_score"] == pytest.approx(0.66)
+            assert ta_data["investigation"]["confidence_score"] == pytest.approx(0.75)
+
+            tb = client.post("/api/twist/twist_b_exoneration")
+            assert tb.status_code == 200
+            tb_data = tb.json()
+            assert tb_data["diff"]["verdict_changed"] is True
+            assert tb_data["diff"]["before"]["verdict"] == "ESCALATE_MERCHANT_AUDIT"
+            assert tb_data["diff"]["after"]["verdict"] == "APPROVE_PAYOUT"
+            assert tb_data["investigation"]["confidence_score"] == pytest.approx(0.95)
+            assert tb_data["investigation"]["risk_score"] == pytest.approx(0.0)
+            assert set(tb_data["active_twists"]) == {"twist_a_invalidation", "twist_b_exoneration"}
+
+            assert client.post("/api/twist/unknown_twist").status_code == 404
+
+            # 7. POST /api/decision/{claim_id}
+            dec = client.post(
+                "/api/decision/CLM-001",
+                json={"decision": "REJECT_FREEZE_RING", "rationale": "Confirmed duplicate receipt ring."},
+            )
+            assert dec.status_code == 200
+            dec_data = dec.json()
+            assert dec_data["entry_id"] == "AUD-0001"
+            assert dec_data["decision"] == "REJECT_FREEZE_RING"
+
+            bad_dec = client.post("/api/decision/CLM-001", json={"decision": "INVALID_ACTION"})
+            assert bad_dec.status_code == 422
+
+            # Verify audit log persists in GET /api/claims
+            after_claims = client.get("/api/claims").json()
+            assert len(after_claims["audit_log"]) == 1
+            clm001 = next(c for c in after_claims["claims"] if c["claim_id"] == "CLM-001")
+            assert clm001["latest_decision"]["decision"] == "REJECT_FREEZE_RING"
+
+            # 8. POST /api/benchmark
+            bm = client.post("/api/benchmark")
+            assert bm.status_code == 200
+            bm_data = bm.json()
+            assert bm_data["total_claims"] == 30
+            assert bm_data["passed_claims"] == 30
+            assert bm_data["fraud_ring_recall_pct"] == 100.0
+            assert bm_data["honest_family_fpr_pct"] == 0.0
+            assert bm_data["escalation_accuracy_pct"] == 100.0
+
+            # 9. POST /api/reset restores clean state
+            rst = client.post("/api/reset")
+            assert rst.status_code == 200
+            assert rst.json()["active_twists"] == []
+            assert rst.json()["audit_log_count"] == 0
+
+            inv_restored = client.post("/api/investigate/CLM-019").json()
+            assert inv_restored["verdict"] == "APPROVE_PAYOUT"
+        finally:
+            client.post("/api/reset")

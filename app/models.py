@@ -16,7 +16,25 @@ VerdictCode = Literal[
     "REJECT_POLICY_VIOLATION",
     "ESCALATE_MERCHANT_AUDIT",
 ]
-HumanDecision = Literal["APPROVE", "REJECT_FREEZE", "ESCALATE"]
+HumanDecision = Literal[
+    "APPROVE_PAYOUT",
+    "REJECT_FREEZE_RING",
+    "ESCALATE_MERCHANT_AUDIT",
+    "APPROVE",
+    "REJECT_FREEZE",
+    "ESCALATE",
+]
+
+_DECISION_ALIASES: dict[str, str] = {
+    "APPROVE": "APPROVE_PAYOUT",
+    "REJECT_FREEZE": "REJECT_FREEZE_RING",
+    "ESCALATE": "ESCALATE_MERCHANT_AUDIT",
+}
+
+
+def normalize_human_decision(decision: str) -> HumanDecision:
+    """Map shorthand aliases to canonical HITL decision identifiers."""
+    return _DECISION_ALIASES.get(decision, decision)  # type: ignore[return-value]
 
 
 class Offer(BaseModel):
@@ -198,6 +216,81 @@ class AuditEntry(BaseModel):
     rationale: str
     decided_by: str = "Human Investigator"
     timestamp: datetime
+
+
+class AgentInvestigationResponse(BaseModel):
+    """Complete Phase 2/3 response payload returned by app/agent.py and /api/investigate."""
+
+    claim_id: str
+    cohort: CohortType
+    merchant_id: str
+    merchant_name: str
+    bill_amount_pkr: float
+    mode: Literal["local_deterministic", "vertex_ai"]
+    gemini_model: str | None = None
+    active_twists: list[str] = Field(default_factory=list)
+    verdict: VerdictCode
+    verdict_category: VerdictCategory
+    recommended_action: str
+    risk_score: float = Field(ge=0.0, le=1.0)
+    risk_score_raw: float
+    base_risk: float
+    confidence_score: float = Field(ge=0.0, le=1.0)
+    base_confidence: float
+    high_value_review: bool = False
+    high_value_reason: str | None = None
+    account_freeze_recommended: bool = False
+    attributions: list[AttributionFactor]
+    confidence_deductions: list[AttributionFactor]
+    conflicts: list[str] = Field(default_factory=list)
+    citations: list[Citation] = Field(default_factory=list)
+    graph: EntityGraphPayload
+    trace: list[ToolTrace]
+    executive_summary: str
+    customer_outcome: str
+    merchant_outcome: str
+
+
+class ClaimSummaryItem(BaseModel):
+    """Queue item returned by GET /api/claims."""
+
+    claim_id: str
+    cohort: CohortType
+    account_id: str
+    offer_id: str
+    merchant_id: str
+    merchant_name: str
+    merchant_location: str
+    claim_timestamp: str
+    bill_amount_pkr: float
+    items: list[str]
+    receipt_hash: str
+    ocr_quality: OCRQuality
+    high_value_review: bool
+    has_pos_log: bool
+    active_twists_on_claim: list[str] = Field(default_factory=list)
+    twist_ids_available: list[str] = Field(default_factory=list)
+    current_verdict: VerdictCode
+    current_category: VerdictCategory
+    risk_score: float
+    confidence_score: float
+    latest_decision: AuditEntry | None = None
+
+
+class DecisionRequest(BaseModel):
+    """Request body for POST /api/decision/{claim_id}."""
+
+    decision: HumanDecision
+    rationale: str = ""
+    decided_by: str = "Human Investigator"
+
+
+class TwistResponse(BaseModel):
+    """Response body for POST /api/twist/{twist_id}."""
+
+    diff: DecisionDiff
+    investigation: AgentInvestigationResponse
+    active_twists: list[str]
 
 
 class BenchmarkClaimResult(BaseModel):

@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LivGuard XAI — Bogo Liv Trust Workbench</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'ui-sans-serif', 'system-ui', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+          },
+        },
+      },
+    };
+  </script>
+  <style>
+    :root {
+      color-scheme: dark;
+    }
+    body {
+      background:
+        radial-gradient(circle at 12% 0%, rgba(56, 189, 248, 0.08), transparent 36%),
+        radial-gradient(circle at 88% 4%, rgba(16, 185, 129, 0.06), transparent 32%),
+        #060b14;
+      font-family: 'Inter', ui-sans-serif, system-ui, sans-serif;
+    }
+    .workbench-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 0.75rem;
+    }
+    @media (min-width: 1024px) {
+      .workbench-grid {
+        grid-template-columns: 25% minmax(0, 45%) minmax(0, 30%);
+        height: calc(100vh - 64px);
+      }
+      .col-scroll {
+        overflow-y: auto;
+        height: 100%;
+      }
+    }
+    .panel {
+      background: rgba(13, 22, 39, 0.92);
+      border: 1px solid rgba(51, 65, 85, 0.65);
+      box-shadow: 0 8px 30px rgba(2, 6, 23, 0.45);
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    /* Custom slim dark scrollbars */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: rgba(15, 23, 42, 0.5);
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(71, 85, 105, 0.65);
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(100, 116, 139, 0.9);
+    }
+    /* Animated dashed edge for active fraud collisions */
+    @keyframes dashFlow {
+      to {
+        stroke-dashoffset: -20;
+      }
+    }
+    .edge-collision {
+      animation: dashFlow 1.4s linear infinite;
+    }
+    /* Subtle pulsing dot for Vertex AI Live */
+    @keyframes softPulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.55; transform: scale(1.18); }
+    }
+    .pulse-dot {
+      animation: softPulse 2s ease-in-out infinite;
+    }
+    /* D3 tooltip */
+    #graph-tooltip {
+      pointer-events: none;
+      transition: opacity 120ms ease;
+    }
+  </style>
+</head>
+<body class="text-slate-100 antialiased min-h-screen overflow-x-hidden">
+  <!-- TOP CONTROL BAR -->
+  <header class="sticky top-0 z-30 h-16 px-4 flex items-center justify-between gap-3 bg-[#08101f]/95 backdrop-blur-md border-b border-slate-800/80">
+    <!-- Brand -->
+    <div class="flex items-center gap-3 min-w-0 shrink-0">
+      <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-sky-500/25 via-cyan-500/20 to-emerald-500/25 border border-sky-400/40 flex items-center justify-center shrink-0">
+        <svg class="w-5 h-5 text-sky-300" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M12 3l7 4v5c0 4.8-3 8.9-7 10-4-1.1-7-5.2-7-10V7l7-4z" />
+          <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4" />
+        </svg>
+      </div>
+      <div class="min-w-0">
+        <div class="flex items-center gap-2">
+          <h1 class="text-sm sm:text-base font-bold tracking-tight text-white truncate">LivGuard XAI</h1>
+          <span class="hidden sm:inline-block text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700/80">
+            Category 3
+          </span>
+        </div>
+        <p class="text-[11px] text-slate-400 truncate">Bogo Liv Trust Workbench • Synthetic Peshawar Dataset</p>
+      </div>
+    </div>
+
+    <!-- Cohort Filter Pills -->
+    <nav id="cohort-filters" class="hidden xl:flex items-center gap-1 p-1 rounded-xl bg-slate-900/80 border border-slate-800">
+      <button data-cohort="all" class="cohort-pill px-2.5 py-1 rounded-lg text-xs font-medium transition">All 30</button>
+      <button data-cohort="fraud_ring" class="cohort-pill px-2.5 py-1 rounded-lg text-xs font-medium transition">Fraud Ring</button>
+      <button data-cohort="honest_family" class="cohort-pill px-2.5 py-1 rounded-lg text-xs font-medium transition">Honest Family</button>
+      <button data-cohort="conflict" class="cohort-pill px-2.5 py-1 rounded-lg text-xs font-medium transition">Conflicts</button>
+      <button data-cohort="clean_baseline" class="cohort-pill px-2.5 py-1 rounded-lg text-xs font-medium transition">Clean</button>
+    </nav>
+
+    <!-- Runtime Badge & Primary Controls -->
+    <div class="flex items-center gap-2 shrink-0">
+      <div id="runtime-badge" class="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-500/10 text-amber-300 border border-amber-500/30 whitespace-nowrap">
+        <span class="w-2 h-2 rounded-full bg-amber-400"></span>
+        <span>Local Deterministic</span>
+      </div>
+      <button id="btn-benchmark" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 hover:bg-sky-400 text-slate-950 transition shadow-sm shadow-sky-500/20 flex items-center gap-1.5 whitespace-nowrap">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M9 17v-6m4 6V7m4 10v-3M5 20h14a1 1 0 001-1V5a1 1 0 00-1-1H5a1 1 0 00-1 1v14a1 1 0 001 1z" />
+        </svg>
+        <span class="hidden md:inline">Run 30-Claim Audit</span>
+        <span class="md:hidden">Audit</span>
+      </button>
+      <button id="btn-reset" title="Reset injected twists and audit decisions" class="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700 transition flex items-center gap-1 whitespace-nowrap">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h5M20 20v-5h-5M5.6 15A8 8 0 0018.4 9M18.4 9A8 8 0 005.6 15" />
+        </svg>
+        <span class="hidden sm:inline">Reset</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Compact Cohort Filters for smaller screens -->
+  <div class="xl:hidden px-3 pt-2.5 flex items-center gap-1 overflow-x-auto">
+    <button data-cohort="all" class="cohort-pill-sm px-2.5 py-1 rounded-lg text-xs font-medium shrink-0 transition">All 30</button>
+    <button data-cohort="fraud_ring" class="cohort-pill-sm px-2.5 py-1 rounded-lg text-xs font-medium shrink-0 transition">Fraud Ring</button>
+    <button data-cohort="honest_family" class="cohort-pill-sm px-2.5 py-1 rounded-lg text-xs font-medium shrink-0 transition">Honest Family</button>
+    <button data-cohort="conflict" class="cohort-pill-sm px-2.5 py-1 rounded-lg text-xs font-medium shrink-0 transition">Conflicts</button>
+    <button data-cohort="clean_baseline" class="cohort-pill-sm px-2.5 py-1 rounded-lg text-xs font-medium shrink-0 transition">Clean</button>
+  </div>
+
+  <!-- THREE-COLUMN FORENSIC WORKBENCH -->
+  <main class="workbench-grid px-3 py-3 max-w-[1920px] mx-auto">
+    <!-- LEFT COLUMN (25%): Demo Presets & 30-Claim Queue -->
+    <aside class="col-scroll flex flex-col gap-3 pr-0.5">
+      <!-- 4 Judge Demo Story Presets -->
+      <section class="panel rounded-2xl p-3">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Judge Demo Presets</h2>
+          <span class="text-[10px] text-slate-500">1-Click Stories</span>
+        </div>
+        <div class="grid grid-cols-1 gap-1.5">
+          <button data-preset="CLM-001" class="preset-btn w-full text-left px-2.5 py-2 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 transition group">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold text-rose-200">1. Fraud Ring (CLM-001)</span>
+              <span class="text-[10px] font-mono text-rose-300/90">REJECT</span>
+            </div>
+            <p class="text-[11px] text-slate-400 mt-0.5">Duplicate receipt collusion across 4 accounts</p>
+          </button>
+
+          <button data-preset="CLM-007" class="preset-btn w-full text-left px-2.5 py-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 transition">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold text-emerald-200">2. Honest Family (CLM-007)</span>
+              <span class="text-[10px] font-mono text-emerald-300/90">0% FP</span>
+            </div>
+            <p class="text-[11px] text-slate-400 mt-0.5">Shared Hayatabad address &amp; phone, unique cards</p>
+          </button>
+
+          <button data-preset="CLM-013" class="preset-btn w-full text-left px-2.5 py-2 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 transition">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold text-amber-200">3. Evidence Gap (CLM-013)</span>
+              <span class="text-[10px] font-mono text-amber-300/90">ESCALATE</span>
+            </div>
+            <p class="text-[11px] text-slate-400 mt-0.5">Missing merchant POS sync (conf &lt; 0.65)</p>
+          </button>
+
+          <div class="rounded-xl bg-violet-500/10 border border-violet-500/30 p-2">
+            <div class="flex items-center justify-between mb-1.5">
+              <span class="text-xs font-semibold text-violet-200">4. Twist Cases</span>
+              <span class="text-[10px] font-mono text-violet-300/90">LIVE DIFF</span>
+            </div>
+            <div class="grid grid-cols-2 gap-1.5">
+              <button data-preset="CLM-019" class="preset-btn px-2 py-1 rounded-lg bg-slate-900/80 hover:bg-violet-500/25 border border-violet-400/30 text-[11px] font-medium text-violet-100 transition">
+                CLM-019 (A)
+              </button>
+              <button data-preset="CLM-011" class="preset-btn px-2 py-1 rounded-lg bg-slate-900/80 hover:bg-violet-500/25 border border-violet-400/30 text-[11px] font-medium text-violet-100 transition">
+                CLM-011 (B)
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Scrollable 30-Claim Queue -->
+      <section class="panel rounded-2xl p-3 flex flex-col min-h-[320px] flex-1">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Claim Queue</h2>
+          <span id="queue-count" class="text-[11px] font-mono text-slate-400 tabular-nums">30 / 30</span>
+        </div>
+        <div id="claim-queue" class="flex flex-col gap-1.5 overflow-y-auto pr-1 max-h-[540px] lg:max-h-none"></div>
+      </section>
+    </aside>
+
+    <!-- CENTER COLUMN (45%): Graph, Decision Diff, XAI Waterfall, Confidence & Citations -->
+    <section class="col-scroll flex flex-col gap-3 px-0.5">
+      <!-- Claim Header Strip -->
+      <div id="claim-header" class="panel rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+        <div class="min-w-0">
+          <div class="flex items-center gap-2 flex-wrap">
+            <h2 id="hdr-claim-id" class="text-base font-bold font-mono text-white">CLM-001</h2>
+            <span id="hdr-cohort" class="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">—</span>
+            <span id="hdr-hv" class="hidden text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-400/40">HIGH VALUE</span>
+            <span id="hdr-freeze" class="hidden text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-400/40">FREEZE RECOMMENDED</span>
+            <span id="hdr-twist" class="hidden text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-violet-500/20 text-violet-200 border border-violet-400/40">TWIST ACTIVE</span>
+          </div>
+          <p id="hdr-meta" class="text-xs text-slate-400 mt-0.5 truncate">Loading claim dossier…</p>
+        </div>
+        <div class="flex items-center gap-2.5 shrink-0">
+          <div class="text-right">
+            <div class="text-[10px] uppercase tracking-wider text-slate-500">Risk / Conf</div>
+            <div id="hdr-scores" class="text-xs font-mono font-semibold text-slate-200 tabular-nums">— / —</div>
+          </div>
+          <div id="hdr-verdict" class="px-3 py-1.5 rounded-xl text-xs font-bold tracking-wide bg-slate-800 text-slate-200 border border-slate-700">—</div>
+        </div>
+      </div>
+
+      <!-- Interactive D3.js Entity-Link Graph -->
+      <section class="panel rounded-2xl p-3 flex flex-col">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+          <div>
+            <h3 class="text-xs font-bold uppercase tracking-wider text-slate-300">Entity-Link Forensic Graph</h3>
+            <p id="graph-subtitle" class="text-[11px] text-slate-400">2-hop Account ↔ Phone / Device / Address / Card / Receipt ↔ Merchant network</p>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <span id="cluster-badge" class="text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">—</span>
+            <button id="btn-reset-zoom" class="px-2 py-1 rounded-lg text-[10px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition">
+              Fit View
+            </button>
+          </div>
+        </div>
+
+        <div class="relative rounded-xl bg-[#070d19] border border-slate-800/90 overflow-hidden h-[320px]">
+          <svg id="entity-graph" class="w-full h-full cursor-grab active:cursor-grabbing"></svg>
+          <div id="graph-tooltip" class="opacity-0 absolute z-20 max-w-[260px] px-2.5 py-2 rounded-lg bg-slate-950/95 border border-slate-700 shadow-xl text-[11px] text-slate-200"></div>
+          <!-- Node & Edge Legend -->
+          <div class="absolute bottom-2 left-2 right-2 flex flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-1.5 rounded-lg bg-slate-950/80 backdrop-blur-sm border border-slate-800/80 text-[10px] text-slate-300 pointer-events-none">
+            <span class="flex items-center gap-1"><i class="w-2.5 h-2.5 rounded-full bg-sky-400 inline-block"></i>Account</span>
+            <span class="flex items-center gap-1"><i class="w-2.5 h-2.5 rounded-full bg-violet-400 inline-block"></i>Phone</span>
+            <span class="flex items-center gap-1"><i class="w-2.5 h-2.5 rounded-full bg-pink-400 inline-block"></i>Device</span>
+            <span class="flex items-center gap-1"><i class="w-2.5 h-2.5 rounded-full bg-amber-400 inline-block"></i>Address</span>
+            <span class="flex items-center gap-1"><i class="w-2.5 h-2.5 rounded-full bg-teal-400 inline-block"></i>Card</span>
+            <span class="flex items-center gap-1"><i class="w-2.5 h-2.5 rounded-full bg-rose-400 inline-block"></i>Receipt Hash</span>
+            <span class="flex items-center gap-1"><i class="w-2.5 h-2.5 rounded bg-indigo-400 inline-block"></i>Merchant</span>
+            <span class="flex items-center gap-1 text-rose-300"><i class="w-4 border-t-2 border-dashed border-rose-400 inline-block"></i>Collision</span>
+            <span class="flex items-center gap-1 text-emerald-300"><i class="w-4 border-t-2 border-emerald-400 inline-block"></i>Household</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Before vs. After Decision Diff Banner (visible when twist applied to current claim) -->
+      <section id="decision-diff-banner" class="hidden rounded-2xl p-3.5 bg-gradient-to-r from-violet-950/75 via-slate-900/95 to-indigo-950/75 border border-violet-500/50 shadow-lg"></section>
+
+      <!-- Additive Risk Waterfall + Confidence Gauge -->
+      <section class="panel rounded-2xl p-3.5 flex flex-col gap-3">
+        <div class="flex items-center justify-between">
+          <div>
+            <h3 class="text-xs font-bold uppercase tracking-wider text-slate-300">SHAP-Style Additive Risk Attribution</h3>
+            <p class="text-[11px] text-slate-400">Deterministic Python math — LLM never invents or overrides scores</p>
+          </div>
+          <div class="text-right tabular-nums">
+            <span class="text-[10px] uppercase text-slate-500 block">Final Clamped Risk</span>
+            <span id="waterfall-final-risk" class="text-sm font-mono font-bold text-white">0.00</span>
+          </div>
+        </div>
+        <div id="waterfall-chart" class="w-full overflow-x-auto"></div>
+
+        <!-- Confidence & Evidence-Gap Gauge -->
+        <div class="pt-2 border-t border-slate-800/80">
+          <div class="flex items-center justify-between mb-1.5">
+            <h4 class="text-xs font-bold uppercase tracking-wider text-slate-300">Confidence &amp; Evidence-Gap Guardrail</h4>
+            <span id="conf-readout" class="text-xs font-mono font-bold text-slate-200 tabular-nums">—</span>
+          </div>
+          <div class="relative h-5 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
+            <div id="conf-bar" class="h-full rounded-full transition-all duration-500 bg-emerald-500" style="width: 0%"></div>
+            <!-- 0.65 escalation guardrail marker -->
+            <div class="absolute top-0 bottom-0 border-l-2 border-dashed border-amber-300/90" style="left: 65%"></div>
+          </div>
+          <div class="flex items-center justify-between text-[10px] font-mono text-slate-500 mt-1">
+            <span>0.00</span>
+            <span class="text-amber-300/90 font-semibold" style="margin-left: 16%">▲ 0.65 Escalate Threshold</span>
+            <span>Base 0.95 / 1.00</span>
+          </div>
+          <div id="conf-deductions" class="flex flex-wrap gap-1.5 mt-2"></div>
+        </div>
+      </section>
+
+      <!-- Quoted Policy & Record Evidence Card + Customer / Merchant Outcomes -->
+      <section class="panel rounded-2xl p-3.5 flex flex-col gap-3">
+        <div class="flex items-center justify-between">
+          <h3 class="text-xs font-bold uppercase tracking-wider text-slate-300">Quoted Policy &amp; Record Evidence</h3>
+          <span id="citation-count" class="text-[10px] font-mono text-slate-400">0 citations</span>
+        </div>
+        <div id="citations-list" class="flex flex-col gap-1.5 max-h-[220px] overflow-y-auto pr-1"></div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800/80">
+          <div class="rounded-xl bg-slate-900/75 border border-slate-800 p-2.5">
+            <div class="text-[10px] font-bold uppercase tracking-wider text-sky-300 mb-1">Customer Outcome</div>
+            <p id="customer-outcome" class="text-[11px] leading-relaxed text-slate-300">—</p>
+          </div>
+          <div class="rounded-xl bg-slate-900/75 border border-slate-800 p-2.5">
+            <div class="text-[10px] font-bold uppercase tracking-wider text-emerald-300 mb-1">Merchant Outcome</div>
+            <p id="merchant-outcome" class="text-[11px] leading-relaxed text-slate-300">—</p>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <!-- RIGHT COLUMN (30%): Twist Simulator, Agent Trace & HITL Decision Gate -->
+    <aside class="col-scroll flex flex-col gap-3 pl-0.5">
+      <!-- Mid-Case Twist Simulator -->
+      <section class="panel rounded-2xl p-3">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-[11px] font-bold uppercase tracking-wider text-violet-300">Mid-Case Twist Simulator</h2>
+          <span class="text-[10px] text-slate-400">Live Re-Evaluation</span>
+        </div>
+        <div class="flex flex-col gap-2">
+          <button id="btn-twist-a" class="w-full text-left px-3 py-2 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/35 transition">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold text-rose-200">Inject Twist A</span>
+              <span id="status-twist-a" class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900/80 text-slate-400">READY</span>
+            </div>
+            <p class="text-[11px] text-slate-300 mt-0.5">CLM-019: Sunday + Excluded Platter POS Update</p>
+            <p class="text-[10px] text-slate-500 mt-0.5">Expects APPROVE → REJECT (0.01 → 0.66 risk)</p>
+          </button>
+
+          <button id="btn-twist-b" class="w-full text-left px-3 py-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/35 transition">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold text-emerald-200">Inject Twist B</span>
+              <span id="status-twist-b" class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900/80 text-slate-400">READY</span>
+            </div>
+            <p class="text-[11px] text-slate-300 mt-0.5">CLM-011: Delayed POS + Family Card Proof</p>
+            <p class="text-[10px] text-slate-500 mt-0.5">Expects ESCALATE → APPROVE (0.60 → 0.95 conf)</p>
+          </button>
+        </div>
+      </section>
+
+      <!-- Live Agent Reasoning Trace -->
+      <section class="panel rounded-2xl p-3 flex flex-col gap-2">
+        <div class="flex items-center justify-between">
+          <h2 class="text-[11px] font-bold uppercase tracking-wider text-slate-300">Agent Reasoning Trace (5 Tools)</h2>
+          <button id="btn-toggle-all-traces" class="text-[10px] text-sky-400 hover:text-sky-300 font-medium">Expand All</button>
+        </div>
+        <!-- Executive Summary Box -->
+        <div class="rounded-xl bg-sky-500/5 border border-sky-500/25 p-2.5">
+          <div class="flex items-center justify-between mb-1">
+            <span class="text-[10px] font-bold uppercase tracking-wider text-sky-300">Executive Synthesis</span>
+            <span id="trace-mode-tag" class="text-[9px] font-mono text-slate-400">local_deterministic</span>
+          </div>
+          <p id="executive-summary" class="text-[11px] leading-relaxed text-slate-200">Select a claim to inspect agent synthesis…</p>
+        </div>
+        <div id="conflicts-box" class="hidden rounded-xl bg-rose-500/10 border border-rose-500/30 p-2.5">
+          <div class="text-[10px] font-bold uppercase tracking-wider text-rose-300 mb-1">Conflicts &amp; Evidence Gaps</div>
+          <ul id="conflicts-list" class="list-disc list-inside text-[11px] text-rose-100/90 space-y-0.5"></ul>
+        </div>
+        <div id="trace-steps" class="flex flex-col gap-1.5"></div>
+      </section>
+
+      <!-- Human-in-the-Loop Decision Gate -->
+      <section class="panel rounded-2xl p-3 flex flex-col gap-2.5">
+        <div class="flex items-center justify-between">
+          <h2 class="text-[11px] font-bold uppercase tracking-wider text-slate-300">HITL Decision Gate</h2>
+          <span class="text-[10px] font-mono text-slate-500">Human Control</span>
+        </div>
+
+        <div id="hitl-warning" class="hidden rounded-xl px-2.5 py-2 text-[11px] border"></div>
+
+        <textarea
+          id="hitl-rationale"
+          rows="2"
+          placeholder="Optional 1-line investigator rationale recorded in audit log…"
+          class="w-full rounded-xl bg-slate-950/80 border border-slate-700/80 focus:border-sky-400 focus:outline-none px-2.5 py-2 text-xs text-slate-100 placeholder-slate-500 resize-none"
+        ></textarea>
+
+        <div class="grid grid-cols-1 gap-1.5">
+          <button data-decision="APPROVE_PAYOUT" class="hitl-btn px-3 py-2 rounded-xl text-xs font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 border border-emerald-500/40 transition flex items-center justify-between">
+            <span>Approve Payout</span>
+            <span class="text-[10px] font-mono opacity-80">APPROVE_PAYOUT</span>
+          </button>
+          <button data-decision="REJECT_FREEZE_RING" class="hitl-btn px-3 py-2 rounded-xl text-xs font-semibold bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 border border-rose-500/40 transition flex items-center justify-between">
+            <span>Reject &amp; Freeze Ring</span>
+            <span class="text-[10px] font-mono opacity-80">REJECT_FREEZE_RING</span>
+          </button>
+          <button data-decision="ESCALATE_MERCHANT_AUDIT" class="hitl-btn px-3 py-2 rounded-xl text-xs font-semibold bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/40 transition flex items-center justify-between">
+            <span>Escalate to Audit</span>
+            <span class="text-[10px] font-mono opacity-80">ESCALATE_AUDIT</span>
+          </button>
+        </div>
+
+        <!-- Timestamped Audit Log -->
+        <div class="pt-2 border-t border-slate-800/80">
+          <div class="flex items-center justify-between mb-1.5">
+            <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Audit Log</span>
+            <span id="audit-count" class="text-[10px] font-mono text-slate-500 tabular-nums">0 entries</span>
+          </div>
+          <div id="audit-log" class="flex flex-col gap-1.5 max-h-[160px] overflow-y-auto pr-1 text-[11px]">
+            <p class="text-slate-500 italic text-[11px]">No human authorizations recorded yet.</p>
+          </div>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <!-- 30-CLAIM AUDIT BENCHMARK MODAL -->
+  <div id="benchmark-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm">
+    <div class="panel rounded-2xl w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden border border-slate-700">
+      <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between gap-3">
+        <div>
+          <h2 class="text-base font-bold text-white">30-Claim Automated Audit Benchmark</h2>
+          <p class="text-xs text-slate-400">Isolated clean-baseline deterministic evaluation across all synthetic Peshawar cohorts</p>
+        </div>
+        <button id="btn-close-benchmark" class="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+
+      <div id="benchmark-body" class="p-5 overflow-y-auto flex-1 flex flex-col gap-4">
+        <div class="text-center py-10 text-slate-400 text-sm">Running 30-claim benchmark…</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none"></div>
+
+  <script src="/static/graph.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

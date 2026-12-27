@@ -77,6 +77,13 @@ class Settings:
             return "vertex_ai"
         return "local_mock"
 
+    @property
+    def agent_mode(self) -> str:
+        """Return active agent orchestration mode: 'vertex_ai' or 'local_deterministic'."""
+        if self.use_enterprise_vertex_ai and self.google_cloud_project:
+            return "vertex_ai"
+        return "local_deterministic"
+
 
 def load_settings(env: dict[str, str] | None = None) -> Settings:
     """Build Settings from the provided mapping or process environment.
